@@ -92,6 +92,8 @@ var eventsub_messages : Dictionary = {}
 var eventsub_connected : bool = false
 var eventsub_restarting : bool = false
 var eventsub_reconnect_url : String = ""
+var eventsub_subscriptions : Array[Dictionary] = []
+var eventsub_reconnect_timer : Timer
 var session_id : String = ""
 var keepalive_timeout : int = 0
 var last_keepalive : int = 0
@@ -468,6 +470,14 @@ func _ensure_chat_reconnect_timer() -> void:
 	chat_reconnect_timer.timeout.connect(_on_chat_reconnect_timeout)
 	add_child(chat_reconnect_timer)
 
+func _ensure_eventsub_reconnect_timer() -> void:
+	if eventsub_reconnect_timer != null:
+		return
+	eventsub_reconnect_timer = Timer.new()
+	eventsub_reconnect_timer.one_shot = true
+	eventsub_reconnect_timer.timeout.connect(_on_eventsub_reconnect_timeout)
+	add_child(eventsub_reconnect_timer)
+
 func _start_token_loop(source: String) -> void:
 	_ensure_token_refresh_timer()
 	token_loop_started_unix = int(Time.get_unix_time_from_system())
@@ -618,6 +628,22 @@ func _schedule_chat_reconnect() -> void:
 	if chat_reconnect_timer.is_stopped():
 		chat_reconnect_timer.start()
 
+func _schedule_eventsub_reconnect() -> void:
+	_ensure_eventsub_reconnect_timer()
+	eventsub_reconnect_timer.wait_time = 5.0
+	if eventsub_reconnect_timer.is_stopped():
+		print("[TWITCH] Scheduling EventSub reconnect in 5.0s...")
+		eventsub_reconnect_timer.start()
+
+func _on_eventsub_reconnect_timeout() -> void:
+	if eventsub != null and eventsub.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		return
+	print("[TWITCH] Attempting EventSub reconnect...")
+	if eventsub_reconnect_url == "":
+		await(connect_to_eventsub())
+	else:
+		await(connect_to_eventsub(eventsub_reconnect_url))
+
 func _flush_pending_chat_commands() -> void:
 	for cmd in pending_chat_commands:
 		chat_queue.append(cmd)
@@ -673,7 +699,7 @@ func _process(delta : float) -> void:
 		ChatState.RECONNECTING:
 			pass  # Wait for reconnect timer
 
-	# Handle EventSub (unchanged)
+	# Handle EventSub.
 	if (eventsub):
 		eventsub.poll()
 		var state := eventsub.get_ready_state()
@@ -691,17 +717,24 @@ func _process(delta : float) -> void:
 					print_debug("Could not connect to EventSub.")
 					events_unavailable.emit()
 					eventsub = null
+					_schedule_eventsub_reconnect()
 				elif(eventsub_restarting):
-					print_debug("Reconnecting to EventSub")
-					eventsub.close()
-					connect_to_eventsub(eventsub_reconnect_url)
-					await(eventsub_connected)
+					print_debug("Reconnecting to EventSub after Twitch redirect.")
+					var reconnect_url := eventsub_reconnect_url
 					eventsub_restarting = false
+					eventsub_connected = false
+					var close_code := eventsub.get_close_code()
+					var close_reason := eventsub.get_close_reason()
+					eventsub = null
+					print_debug("EventSub reconnecting after server request. Close code: %s, reason: %s" % [close_code, close_reason])
+					_schedule_eventsub_reconnect()
 				else:
 					print_debug("Disconnected from EventSub.")
 					events_disconnected.emit()
 					eventsub_connected = false
-					print_debug("Connection closed! [%s]: %s"%[websocket.get_close_code(), websocket.get_close_reason()])
+					print_debug("Connection closed! [%s]: %s"%[eventsub.get_close_code(), eventsub.get_close_reason()])
+					eventsub = null
+					_schedule_eventsub_reconnect()
 
 func process_event(data : PackedByteArray) -> void:
 	var msg : Dictionary = JSON.parse_string(data.get_string_from_utf8())
@@ -752,11 +785,29 @@ func connect_to_eventsub(url : String = "wss://eventsub.wss.twitch.tv/ws") -> bo
 		if elapsed_sec >= EVENTSUB_CONNECT_TIMEOUT_SEC:
 			print("[TWITCH] EventSub connect timed out waiting for session welcome.")
 			return false
+	print("[TWITCH] Reconnected EventSub session. Re-registering %d subscriptions..." % eventsub_subscriptions.size())
+	for sub in eventsub_subscriptions:
+		print("[TWITCH] Re-registering EventSub subscription: %s" % sub["type"])
+		await(_register_eventsub_subscription(sub["type"], int(sub["version"]), sub["condition"]))
 	return true
 
 # Refer to https://dev.twitch.tv/docs/eventsub/eventsub-subscription-types/ for details on
 # which API versions are available and which conditions are required.
 func subscribe_event(event_name : String, version : int, conditions : Dictionary) -> void:
+	var condition_key := JSON.stringify(conditions)
+	for existing in eventsub_subscriptions:
+		if existing["type"] == event_name and existing["version"] == str(version) and existing.get("condition_key", "") == condition_key:
+			return
+	var subscription := {
+		"type": event_name,
+		"version": str(version),
+		"condition": conditions.duplicate(true),
+		"condition_key": condition_key
+	}
+	eventsub_subscriptions.append(subscription)
+	await(_register_eventsub_subscription(event_name, version, conditions))
+
+func _register_eventsub_subscription(event_name : String, version : int, conditions : Dictionary) -> void:
 	var data : Dictionary = {}
 	data["type"] = event_name
 	data["version"] = str(version)
@@ -765,6 +816,7 @@ func subscribe_event(event_name : String, version : int, conditions : Dictionary
 		"method":"websocket",
 		"session_id":session_id
 	}
+	print("[TWITCH] Registering EventSub subscription: %s" % event_name)
 	var request : HTTPRequest = HTTPRequest.new()
 	add_child(request)
 	request.request("https://api.twitch.tv/helix/eventsub/subscriptions", [USER_AGENT, "Authorization: Bearer " + token["access_token"], "Client-Id:" + client_id, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(data))
