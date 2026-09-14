@@ -168,6 +168,13 @@ func _on_image_downloaded(
 func spawn_lurker(user_name: String, url: String, image: Image):
 	print("spawning lurker: ", user_name)
 	
+	if track_manager == null:
+		push_error("Cannot spawn lurker: track manager is missing for " + user_name)
+		return
+	if track_manager.track == null:
+		push_error("Cannot spawn lurker: no active track selected for " + user_name + "; preserving the current map instead of forcing track 1.")
+		return
+	
 	var new_lurker = lurker_prefab.instantiate()
 	track_manager.track.add_child(new_lurker)
 	

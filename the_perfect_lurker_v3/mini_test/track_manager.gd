@@ -111,7 +111,9 @@ func _on_track_button_pressed(track_node: Node2D) -> void:
 	track_selected.emit(track_node)
 
 func _initialize_track(track_node: Node2D) -> void:
-	if is_track_selected:
+	if track_node == null:
+		return
+	if is_track_selected and track != null and track.get_parent() == track_node:
 		return
 	is_track_selected = true
 	# Always force the selected track visible, even if its default scene visibility is off.
@@ -119,6 +121,8 @@ func _initialize_track(track_node: Node2D) -> void:
 	
 	track = track_node.find_child('track_path')
 	pit = track_node.find_child('track_path_pit')
+	if track == null:
+		push_error("Selected track is missing a child named 'track_path': " + track_node.name)
 	#turn off other tracks and logic 
 	#for this a loop is best 
 	for t in tracks:
