@@ -98,7 +98,6 @@ point_count = 51
 metadata/_edit_vertical_guides_ = [1920.0]
 
 [node name="track" type="Node2D" parent="."]
-visible = false
 
 [node name="RoadAsphalt22" type="Sprite2D" parent="track"]
 position = Vector2(599, 406)
@@ -289,6 +288,7 @@ shape = SubResource("CircleShape2D_0odxb")
 metadata/_edit_lock_ = true
 
 [node name="track5" type="Node2D" parent="."]
+visible = false
 position = Vector2(0.0351257, 0.416756)
 
 [node name="Starroad" type="Sprite2D" parent="track5"]
@@ -381,6 +381,7 @@ script = ExtResource("27_2h0l2")
 script = ExtResource("18_cegan")
 
 [node name="ui_root" type="MarginContainer" parent="."]
+visible = false
 anchors_preset = 15
 anchor_right = 1.0
 anchor_bottom = 1.0

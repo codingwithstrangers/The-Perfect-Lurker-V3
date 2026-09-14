@@ -80,32 +80,32 @@ func _ready() -> void:
 	reconnect_timer.one_shot = true
 	reconnect_timer.wait_time = RECONNECT_DELAY_SEC
 	reconnect_timer.timeout.connect(_on_reconnect_timer_timeout)
-	call_deferred("add_child", reconnect_timer)
+	add_child(reconnect_timer)
 
 	irc_reconnect_timer = Timer.new()
 	irc_reconnect_timer.one_shot = true
 	irc_reconnect_timer.wait_time = RECONNECT_DELAY_SEC
 	irc_reconnect_timer.timeout.connect(_on_irc_reconnect_timer_timeout)
-	call_deferred("add_child", irc_reconnect_timer)
+	add_child(irc_reconnect_timer)
 
 	eventsub_reconnect_timer = Timer.new()
 	eventsub_reconnect_timer.one_shot = true
 	eventsub_reconnect_timer.wait_time = RECONNECT_DELAY_SEC
 	eventsub_reconnect_timer.timeout.connect(_on_eventsub_reconnect_timer_timeout)
-	call_deferred("add_child", eventsub_reconnect_timer)
+	add_child(eventsub_reconnect_timer)
 
 	health_timer = Timer.new()
 	health_timer.one_shot = false
 	health_timer.wait_time = HEALTHCHECK_INTERVAL_SEC
 	health_timer.timeout.connect(_healthcheck_connection)
-	call_deferred("add_child", health_timer)
+	add_child(health_timer)
 	health_timer.start()
 
 	chat_sync_timer = Timer.new()
 	chat_sync_timer.one_shot = false
 	chat_sync_timer.wait_time = chat_sync_interval_seconds
 	chat_sync_timer.timeout.connect(_on_chat_sync_timer_timeout)
-	call_deferred("add_child", chat_sync_timer)
+	add_child(chat_sync_timer)
 	chat_sync_timer.start()
 	_write_chat_names_snapshot_file()
 
@@ -136,6 +136,17 @@ func try_login(
 	eventsub_current_reconnect_delay = RECONNECT_DELAY_SEC
 	await _connect_and_subscribe()
 
+func _emit_connection_confirmation() -> void:
+	if login_channel == "":
+		return
+	if connected and channels.has(login_channel):
+		chat("Twitch connection restored.", login_channel)
+		return
+	if connected and channels.size() == 1:
+		chat("Twitch connection restored.", channels.keys()[0])
+		return
+	event_stream.system_message.emit("Twitch connection restored.")
+
 func _connect_and_subscribe() -> void:
 	# Unified path used for first login and all reconnect attempts.
 	_load_login_from_settings_if_needed()
@@ -154,7 +165,7 @@ func _connect_and_subscribe() -> void:
 	current_reconnect_delay = RECONNECT_DELAY_SEC
 	_update_status_label("Connected")
 	if login_channel != "":
-		event_stream.system_message.emit("Twitch connection restored.")
+		_emit_connection_confirmation()
 
 func _connect_irc_only() -> void:
 	var success = await(connect_to_irc())
