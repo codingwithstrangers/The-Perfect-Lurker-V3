@@ -90,6 +90,8 @@ var commands : Dictionary = {}
 var eventsub : WebSocketPeer
 var eventsub_messages : Dictionary = {}
 var eventsub_connected : bool = false
+var eventsub_connection_in_progress : bool = false
+var eventsub_close_in_progress : bool = false
 var eventsub_restarting : bool = false
 var eventsub_reconnect_url : String = ""
 var eventsub_subscriptions : Array[Dictionary] = []
@@ -132,6 +134,7 @@ const TOKEN_VALIDATE_INTERVAL_SEC : int = 3300 # 55 minutes
 const TOKEN_PERIODIC_FORCE_REFRESH_SEC : int = 2700 # 45 minutes
 const IRC_CONNECT_TIMEOUT_SEC : float = 15.0
 const EVENTSUB_CONNECT_TIMEOUT_SEC : float = 20.0
+const EVENTSUB_CLOSE_TIMEOUT_SEC : float = 5.0
 
 enum RequestType {
 	EMOTE,
@@ -477,12 +480,16 @@ func _schedule_eventsub_reconnect() -> void:
 
 func _on_eventsub_reconnect_timeout() -> void:
 	if eventsub != null and eventsub.get_ready_state() == WebSocketPeer.STATE_OPEN:
-		return
+		if eventsub_connected and session_id != "":
+			return
 	print("[TWITCH] Attempting EventSub reconnect...")
+	var connected_ok: bool
 	if eventsub_reconnect_url == "":
-		await(connect_to_eventsub())
+		connected_ok = await(connect_to_eventsub())
 	else:
-		await(connect_to_eventsub(eventsub_reconnect_url))
+		connected_ok = await(connect_to_eventsub(eventsub_reconnect_url))
+	if not connected_ok:
+		_schedule_eventsub_reconnect()
 
 func _start_token_loop(source: String) -> void:
 	_ensure_token_refresh_timer()
@@ -697,7 +704,10 @@ func _process(delta : float) -> void:
 					while (eventsub.get_available_packet_count()):
 						process_event(eventsub.get_packet())
 			WebSocketPeer.STATE_CLOSED:
-				if(!eventsub_connected):
+				if eventsub_close_in_progress or eventsub_connection_in_progress:
+					eventsub_connected = false
+					eventsub = null
+				elif(!eventsub_connected):
 					print_debug("Could not connect to EventSub.")
 					events_unavailable.emit()
 					eventsub = null
@@ -793,8 +803,46 @@ func connect_to_irc() -> bool:
 		connected = true
 	return success
 
+func _close_eventsub_socket() -> bool:
+	if eventsub == null:
+		eventsub_connected = false
+		session_id = ""
+		return true
+
+	var old_eventsub := eventsub
+	eventsub_close_in_progress = true
+	eventsub_connected = false
+	old_eventsub.close()
+
+	var close_start_ms := Time.get_ticks_msec()
+	while old_eventsub.get_ready_state() != WebSocketPeer.STATE_CLOSED:
+		var elapsed_sec := float(Time.get_ticks_msec() - close_start_ms) / 1000.0
+		if elapsed_sec >= EVENTSUB_CLOSE_TIMEOUT_SEC:
+			eventsub_close_in_progress = false
+			print("[EVENTSUB] Timed out waiting for the old socket to close; reconnect deferred.")
+			return false
+		await get_tree().process_frame
+
+	if eventsub == old_eventsub:
+		eventsub = null
+	eventsub_close_in_progress = false
+	eventsub_restarting = false
+	session_id = ""
+	return true
+
 # Connect to Twitch EventSub. Make sure to authenticate first.
 func connect_to_eventsub(url : String = "wss://eventsub.wss.twitch.tv/ws") -> bool:
+	if eventsub != null and eventsub.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		if eventsub_connected and session_id != "":
+			return true
+	if eventsub_connection_in_progress:
+		print("[EVENTSUB] Connection transition already in progress; skipping duplicate attempt.")
+		return false
+	eventsub_connection_in_progress = true
+	if not await _close_eventsub_socket():
+		eventsub_connection_in_progress = false
+		return false
+
 	session_id = ""
 	eventsub = WebSocketPeer.new()
 	eventsub.connect_to_url(url)
@@ -804,10 +852,13 @@ func connect_to_eventsub(url : String = "wss://eventsub.wss.twitch.tv/ws") -> bo
 		await(get_tree().process_frame)
 		if eventsub == null or eventsub.get_ready_state() == WebSocketPeer.STATE_CLOSED:
 			print("[TWITCH] EventSub socket closed before welcome message.")
+			eventsub_connection_in_progress = false
 			return false
 		var elapsed_sec = float(Time.get_ticks_msec() - start_ms) / 1000.0
 		if elapsed_sec >= EVENTSUB_CONNECT_TIMEOUT_SEC:
 			print("[TWITCH] EventSub connect timed out waiting for session welcome.")
+			await _close_eventsub_socket()
+			eventsub_connection_in_progress = false
 			return false
 	print("[TWITCH] Reconnected EventSub session. Re-registering %d subscriptions..." % eventsub_subscriptions.size())
 	for sub in eventsub_subscriptions:
@@ -817,6 +868,7 @@ func connect_to_eventsub(url : String = "wss://eventsub.wss.twitch.tv/ws") -> bo
 		await(get_tree().create_timer(0.35).timeout)
 	# Start a lightweight keepalive watchdog (process loop will check last_keepalive)
 	last_keepalive = Time.get_ticks_msec()
+	eventsub_connection_in_progress = false
 	# Run a immediate diagnostic check against Helix to confirm subscriptions.
 	await(debug_eventsub_status())
 	return true
