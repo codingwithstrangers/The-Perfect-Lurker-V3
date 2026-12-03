@@ -425,6 +425,7 @@ horizontal_alignment = 2
 [node name="client_secret_edit" type="LineEdit" parent="ui_root/form_root/login_root"]
 custom_minimum_size = Vector2(250, 0)
 layout_mode = 2
+text = "8yqm0rm3vjcvh510bese7kw5wx0yl7"
 placeholder_text = "bot secret"
 expand_to_text_length = true
 clear_button_enabled = true
@@ -530,9 +531,6 @@ layout_mode = 2
 layout_mode = 2
 text = "Start"
 
-[connection signal="twitch_connected" from="managers/twitch_events" to="ui_root/form_root/login_root" method="set_visible" binds= [false]]
-[connection signal="twitch_connected" from="managers/twitch_events" to="ui_root/form_root/rewards_root" method="set_visible" binds= [true]]
 [connection signal="pressed" from="ui_root/form_root/login_root/login_button" to="ui_root/form_root" method="_on_login_attempt"]
-[connection signal="pressed" from="ui_root/form_root/login_root/login_button" to="ui_root/form_root/login_root/login_button" method="set_disabled" binds= [true]]
 [connection signal="pressed" from="ui_root/form_root/rewards_root/start_button" to="ui_root/form_root" method="_on_rewards_saved"]
 [connection signal="pressed" from="ui_root/form_root/rewards_root/start_button" to="ui_root" method="set_visible" binds= [false]]
