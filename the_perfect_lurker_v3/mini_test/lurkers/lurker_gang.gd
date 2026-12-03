@@ -371,6 +371,46 @@ func _save_kicked_users() -> void:
 	for user_name in kicked_users.keys():
 		file.store_line(user_name)
 
+
+func save_session_state() -> void:
+	# Save minimal session state to resume after re-auth.
+	var out: Dictionary = {}
+	out["current_run_id"] = current_run_id
+	out["kicked_users"] = kicked_users.duplicate(true)
+	out["placement_counts"] = placement_counts.duplicate(true)
+	out["lurker_usernames"] = lurkers.keys()
+	# Persist to user://results/session_state.json
+	var path := "user://results/session_state.json"
+	var f := FileAccess.open(path, FileAccess.WRITE)
+	if f == null:
+		push_error("Failed to open session state file for writing: " + path)
+		return
+	f.store_string(JSON.stringify(out))
+	f.close()
+	print("Saved session state to: " + path)
+
+
+func _load_session_state() -> void:
+	# Load session state if available. Only restores lightweight state.
+	var path := "user://results/session_state.json"
+	if not FileAccess.file_exists(path):
+		return
+	var f := FileAccess.open(path, FileAccess.READ)
+	if f == null:
+		return
+	var parsed := JSON.parse_string(f.get_as_text())
+	f.close()
+	if typeof(parsed) != TYPE_DICTIONARY:
+		return
+	var data: Dictionary = parsed
+	if data.has("current_run_id"):
+		current_run_id = str(data["current_run_id"])
+	if data.has("kicked_users") and typeof(data["kicked_users"]) == TYPE_DICTIONARY:
+		kicked_users = data["kicked_users"].duplicate(true)
+	if data.has("placement_counts") and typeof(data["placement_counts"]) == TYPE_DICTIONARY:
+		placement_counts = data["placement_counts"].duplicate(true)
+	print("Loaded session state from: " + path)
+
 func _load_placement_counts() -> void:
 	var read_path = _resolve_existing_results_file_path(results_csv_path)
 	var file = FileAccess.open(read_path, FileAccess.READ)

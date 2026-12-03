@@ -59,7 +59,7 @@ signal event(type, data)
 @export var chat_timeout_ms : int = 320
 
 ## Scopes to request for the token. Look at https://dev.twitch.tv/docs/authentication/scopes/ for a list of all available scopes.
-@export var scopes : Array[String] = ["chat:edit", "chat:read"]
+@export var scopes : Array[String] = ["chat:edit", "chat:read", "channel:read:redemptions"]
 
 @export_category("Emotes/Badges")
 
@@ -92,6 +92,8 @@ var eventsub_messages : Dictionary = {}
 var eventsub_connected : bool = false
 var eventsub_restarting : bool = false
 var eventsub_reconnect_url : String = ""
+var eventsub_subscriptions : Array[Dictionary] = []
+var eventsub_reconnect_timer : Timer
 var session_id : String = ""
 var keepalive_timeout : int = 0
 var last_keepalive : int = 0
@@ -115,6 +117,8 @@ var token_refresh_retry_count : int = 0
 var token_refresh_retry_next_unix : int = 0
 var token_loop_started_unix : int = 0
 var token_force_refresh_test_done : bool = false
+var last_token_validate_unix : int = 0
+var last_forced_refresh_unix : int = 0
 
 const USER_AGENT : String = "User-Agent: GIFT/4.1.5 (Godot Engine)"
 const TWITCH_RECONNECT_MAX_ATTEMPTS : int = 3
@@ -124,6 +128,8 @@ const TOKEN_FORCE_TEST_REFRESH_AFTER_SEC : int = 180
 const TOKEN_REFRESH_RETRY_BASE_SEC : float = 15.0
 const TOKEN_REFRESH_RETRY_MAX_SEC : float = 300.0
 const TOKEN_REFRESH_MAX_RETRIES : int = 6
+const TOKEN_VALIDATE_INTERVAL_SEC : int = 3300 # 55 minutes
+const TOKEN_PERIODIC_FORCE_REFRESH_SEC : int = 2700 # 45 minutes
 const IRC_CONNECT_TIMEOUT_SEC : float = 15.0
 const EVENTSUB_CONNECT_TIMEOUT_SEC : float = 20.0
 
@@ -164,6 +170,13 @@ func _init():
 		for key in RequestType.keys():
 			if (!DirAccess.dir_exists_absolute(disk_cache_path + "/" + key)):
 				DirAccess.make_dir_recursive_absolute(disk_cache_path + "/" + key)
+
+func _ready() -> void:
+	# Ensure this node always processes so WebSocketPeer.poll() is called even
+	# if the tree is paused. Required in Godot 4 to keep EventSub alive.
+	process_mode = Node.PROCESS_MODE_ALWAYS
+	# Load any persisted EventSub subscription bookkeeping.
+	_load_eventsub_subscriptions()
 
 # Authenticate to authorize GIFT to use your account to process events and messages.
 func authenticate(client_id, client_secret) -> void:
@@ -447,6 +460,30 @@ func _ensure_token_refresh_timer() -> void:
 	token_refresh_timer.timeout.connect(_on_token_refresh_tick)
 	add_child(token_refresh_timer)
 
+func _ensure_eventsub_reconnect_timer() -> void:
+	if eventsub_reconnect_timer != null:
+		return
+	eventsub_reconnect_timer = Timer.new()
+	eventsub_reconnect_timer.one_shot = true
+	eventsub_reconnect_timer.timeout.connect(_on_eventsub_reconnect_timeout)
+	add_child(eventsub_reconnect_timer)
+
+func _schedule_eventsub_reconnect() -> void:
+	_ensure_eventsub_reconnect_timer()
+	eventsub_reconnect_timer.wait_time = 5.0
+	if eventsub_reconnect_timer.is_stopped():
+		print("[TWITCH] Scheduling EventSub reconnect in 5.0s...")
+		eventsub_reconnect_timer.start()
+
+func _on_eventsub_reconnect_timeout() -> void:
+	if eventsub != null and eventsub.get_ready_state() == WebSocketPeer.STATE_OPEN:
+		return
+	print("[TWITCH] Attempting EventSub reconnect...")
+	if eventsub_reconnect_url == "":
+		await(connect_to_eventsub())
+	else:
+		await(connect_to_eventsub(eventsub_reconnect_url))
+
 func _start_token_loop(source: String) -> void:
 	_ensure_token_refresh_timer()
 	token_loop_started_unix = int(Time.get_unix_time_from_system())
@@ -508,6 +545,10 @@ func _attempt_token_refresh(reason: String) -> bool:
 	print("[TOKEN] Refresh validated successfully for user: ", username)
 	_emit_token_refresh_status("success", {"reason": reason, "username": username})
 	user_token_valid.emit()
+	# After a successful token refresh, re-sync our EventSub subscriptions with Helix
+	# so any subscriptions that couldn't be re-registered due to auth issues get fixed.
+	if eventsub_connected:
+		await(_sync_eventsub_subscriptions())
 	return true
 
 # Periodic token loop:
@@ -538,6 +579,39 @@ func _on_token_refresh_tick() -> void:
 			token_refresh_retry_count = 0
 			token_refresh_retry_next_unix = 0
 			return
+
+	# Periodic forced refresh: proactively rotate the token every TOKEN_PERIODIC_FORCE_REFRESH_SEC
+	if last_forced_refresh_unix == 0 or (now - last_forced_refresh_unix) >= TOKEN_PERIODIC_FORCE_REFRESH_SEC:
+		last_forced_refresh_unix = now
+		if token.has("refresh_token") and token.get("refresh_token", "") != "":
+			print("[TOKEN] Periodic forced refresh due; attempting refresh.")
+			var forced_ok2 = await(_attempt_token_refresh("periodic_forced"))
+			if forced_ok2:
+				token_refresh_retry_count = 0
+				token_refresh_retry_next_unix = 0
+				return
+			else:
+				print("[TOKEN] Periodic forced refresh failed; will retry via normal loop.")
+		else:
+			print("[TOKEN] No refresh token available; skipping periodic forced refresh.")
+
+	# Periodic explicit validation: validate token every TOKEN_VALIDATE_INTERVAL_SEC.
+	if last_token_validate_unix == 0 or (now - last_token_validate_unix) >= TOKEN_VALIDATE_INTERVAL_SEC:
+		last_token_validate_unix = now
+		var valid_name = await(is_token_valid(token["access_token"]))
+		if valid_name == "":
+			print("[TOKEN] Periodic validation failed; attempting refresh.")
+			var refreshed = await(_attempt_token_refresh("validate_timer"))
+			if not refreshed:
+				print("[TOKEN] Validate+refresh failed; token invalid. Emitting user_token_invalid.")
+				user_token_invalid.emit()
+				return
+			else:
+				# successful refresh/validation
+				token_refresh_retry_count = 0
+				token_refresh_retry_next_unix = 0
+				last_token_validate_unix = now
+				return
 	if token_refresh_retry_next_unix > 0 and now < token_refresh_retry_next_unix:
 		return
 
@@ -627,20 +701,33 @@ func _process(delta : float) -> void:
 					print_debug("Could not connect to EventSub.")
 					events_unavailable.emit()
 					eventsub = null
+					_schedule_eventsub_reconnect()
+
+			# EventSub watchdog: ensure we receive keepalives within the expected window.
+			if eventsub_connected:
+				if keepalive_timeout > 0 and last_keepalive > 0:
+					var elapsed = (Time.get_ticks_msec() - last_keepalive) / 1000
+					# If we've missed two keepalive intervals, reconnect and re-register subs.
+					if elapsed > (keepalive_timeout * 2):
+						print("[EVENTSUB] Keepalive missed (elapsed=", elapsed, ") — scheduling reconnect.")
+						eventsub_connected = false
+						_schedule_eventsub_reconnect()
 				elif(eventsub_restarting):
-					print_debug("Reconnecting to EventSub")
-					eventsub.close()
-					connect_to_eventsub(eventsub_reconnect_url)
-					await(eventsub_connected)
+					print_debug("EventSub reconnecting after server request. Close code: %s, reason: %s" % [eventsub.get_close_code(), eventsub.get_close_reason()])
 					eventsub_restarting = false
+					eventsub_connected = false
+					eventsub = null
+					_schedule_eventsub_reconnect()
 				else:
 					print_debug("Disconnected from EventSub.")
 					events_disconnected.emit()
 					eventsub_connected = false
-					print_debug("Connection closed! [%s]: %s"%[websocket.get_close_code(), websocket.get_close_reason()])
+					print_debug("Connection closed! [%s]: %s"%[eventsub.get_close_code(), eventsub.get_close_reason()])
+					_schedule_eventsub_reconnect()
 
 func process_event(data : PackedByteArray) -> void:
 	var msg : Dictionary = JSON.parse_string(data.get_string_from_utf8())
+	print("[EVENTSUB] recv type=%s id=%s" % [msg.get("metadata", {}).get("message_type", "?"), msg.get("metadata", {}).get("message_id", "?")])
 	if (eventsub_messages.has(msg["metadata"]["message_id"])):
 		return
 	eventsub_messages[msg["metadata"]["message_id"]] = Time.get_ticks_msec()
@@ -651,6 +738,13 @@ func process_event(data : PackedByteArray) -> void:
 			session_id = payload["session"]["id"]
 			keepalive_timeout = payload["session"]["keepalive_timeout_seconds"]
 			events_id.emit(session_id)
+			print("[EVENTSUB] session_welcome payload: %s" % JSON.stringify(payload))
+			# Attempt to register subscriptions immediately to satisfy Twitch's welcome window.
+			for sub in eventsub_subscriptions:
+				await(_register_eventsub_subscription(sub["type"], int(sub["version"]), sub["condition"]))
+				await(get_tree().create_timer(0.25).timeout)
+			# Follow-up sync to ensure Helix and local bookkeeping match.
+			await(_sync_eventsub_subscriptions())
 		"session_keepalive":
 			if (payload.has("session")):
 				keepalive_timeout = payload["session"]["keepalive_timeout_seconds"]
@@ -715,11 +809,71 @@ func connect_to_eventsub(url : String = "wss://eventsub.wss.twitch.tv/ws") -> bo
 		if elapsed_sec >= EVENTSUB_CONNECT_TIMEOUT_SEC:
 			print("[TWITCH] EventSub connect timed out waiting for session welcome.")
 			return false
+	print("[TWITCH] Reconnected EventSub session. Re-registering %d subscriptions..." % eventsub_subscriptions.size())
+	for sub in eventsub_subscriptions:
+		print("[TWITCH] Re-registering EventSub subscription: %s" % sub["type"])
+		await(_register_eventsub_subscription(sub["type"], int(sub["version"]), sub["condition"]))
+		# Small pause between registration requests to avoid hitting Helix rate limits.
+		await(get_tree().create_timer(0.35).timeout)
+	# Start a lightweight keepalive watchdog (process loop will check last_keepalive)
+	last_keepalive = Time.get_ticks_msec()
+	# Run a immediate diagnostic check against Helix to confirm subscriptions.
+	await(debug_eventsub_status())
 	return true
+
+func debug_eventsub_status() -> void:
+	print("[EVENTSUB-DEBUG] ready_state=%s connected=%s session_id=%s keepalive_timeout=%s last_keepalive=%s local_sub_count=%d" % [eventsub.get_ready_state() if eventsub else "none", str(eventsub_connected), session_id, keepalive_timeout, last_keepalive, eventsub_subscriptions.size()])
+	# Query Helix subscriptions and report whether each local subscription exists on Helix.
+	var request : HTTPRequest = HTTPRequest.new()
+	add_child(request)
+	request.request("https://api.twitch.tv/helix/eventsub/subscriptions", [USER_AGENT, "Authorization: Bearer " + token["access_token"], "Client-Id:" + client_id, "Content-Type: application/json"], HTTPClient.METHOD_GET)
+	var reply : Array = await(request.request_completed)
+	request.queue_free()
+	var code := int(reply[1])
+	var body := reply[3].get_string_from_utf8()
+	if code < 200 or code >= 300:
+		print("[EVENTSUB-DEBUG] Helix GET subscriptions failed (HTTP %d): %s" % [code, body])
+		return
+	var parsed = JSON.parse_string(body)
+	var response : Dictionary = parsed if typeof(parsed) == TYPE_DICTIONARY else {}
+	var existing := {}
+	if response.has("data"):
+		for item in response["data"]:
+			var cond_key := JSON.stringify(item.get("condition", {}))
+			existing[item["type"] + "|" + item.get("version", "") + "|" + cond_key] = true
+	# Report missing subscriptions
+	for sub in eventsub_subscriptions:
+		var key := sub["type"] + "|" + sub.get("version", "") + "|" + sub.get("condition_key", "")
+		if not existing.has(key):
+			print("[EVENTSUB-DEBUG] Local subscription MISSING on Helix: %s" % sub["type"])
+		else:
+			print("[EVENTSUB-DEBUG] Local subscription present on Helix: %s" % sub["type"])
+	print("[EVENTSUB-DEBUG] Helix subscriptions body size=%d" % body.length())
 
 # Refer to https://dev.twitch.tv/docs/eventsub/eventsub-subscription-types/ for details on
 # which API versions are available and which conditions are required.
 func subscribe_event(event_name : String, version : int, conditions : Dictionary) -> void:
+	var condition_key := JSON.stringify(conditions)
+	for existing in eventsub_subscriptions:
+		if existing["type"] == event_name and existing["version"] == str(version) and existing.get("condition_key", "") == condition_key:
+			return
+	var subscription := {
+		"type": event_name,
+		"version": str(version),
+		"condition": conditions.duplicate(true),
+		"condition_key": condition_key
+	}
+	eventsub_subscriptions.append(subscription)
+	# Persist bookkeeping immediately so restarts/refreshes know what to sync.
+	_save_eventsub_subscriptions()
+	# If we don't currently have a valid EventSub session id, defer the
+	# HTTP registration until we receive `session_welcome` (or reconnect).
+	if session_id == "":
+		print("[EVENTSUB] Deferring registration for %s until session welcome." % event_name)
+		return
+	await(_register_eventsub_subscription(event_name, version, conditions))
+
+func _register_eventsub_subscription(event_name : String, version : int, conditions : Dictionary) -> void:
 	var data : Dictionary = {}
 	data["type"] = event_name
 	data["version"] = str(version)
@@ -728,16 +882,102 @@ func subscribe_event(event_name : String, version : int, conditions : Dictionary
 		"method":"websocket",
 		"session_id":session_id
 	}
+	print("[TWITCH] Registering EventSub subscription: %s" % event_name)
+	var max_retries := 5
+	var attempt := 0
+	while attempt <= max_retries:
+		var request : HTTPRequest = HTTPRequest.new()
+		add_child(request)
+		request.request("https://api.twitch.tv/helix/eventsub/subscriptions", [USER_AGENT, "Authorization: Bearer " + token["access_token"], "Client-Id:" + client_id, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(data))
+		var reply : Array = await(request.request_completed)
+		request.queue_free()
+		var response_code := int(reply[1])
+		var raw_body := reply[3].get_string_from_utf8()
+		var parsed = JSON.parse_string(raw_body)
+		var response : Dictionary = parsed if typeof(parsed) == TYPE_DICTIONARY else {}
+		if response_code == 429:
+			# Rate limited; backoff and retry
+			var backoff := pow(2, attempt) * 1.0
+			print("[EVENTSUB] Rate limited when registering '%s' (429). Backing off %.1f s (attempt %d)." % [event_name, backoff, attempt])
+			await(get_tree().create_timer(backoff).timeout)
+			attempt += 1
+			continue
+		if response_code == 401:
+			# Authorization failed; try refreshing token then retry once.
+			print("[EVENTSUB] Received 401 when registering '%s'. Attempting token refresh..." % event_name)
+			var refreshed_ok = await(_attempt_token_refresh("register_401"))
+			if refreshed_ok:
+				print("[EVENTSUB] Token refreshed; retrying registration for '%s'" % event_name)
+				attempt += 1
+				continue
+			else:
+				print("[EVENTSUB] Token refresh failed during registration for '%s'." % event_name)
+				return
+		if response_code < 200 or response_code >= 300:
+			print("Subscription HTTP error (code=%d) for '%s'. Body: %s" % [response_code, event_name, raw_body])
+			return
+		if (response.has("error")):
+			print("Subscription failed for event '%s'. Error %s (%s): %s" % [event_name, response.get("status", "?"), response.get("error", "?"), response.get("message", "?")])
+			return
+		print("Now listening to '%s' events." % event_name)
+		return
+	# If we exhausted retries, log and give up for now
+	print("[EVENTSUB] Failed to register '%s' after %d attempts." % [event_name, max_retries])
+
+# Sync local subscription bookkeeping with what Helix currently lists. Registers any missing local subscriptions.
+func _sync_eventsub_subscriptions() -> void:
+	if eventsub_subscriptions.empty():
+		return
 	var request : HTTPRequest = HTTPRequest.new()
 	add_child(request)
-	request.request("https://api.twitch.tv/helix/eventsub/subscriptions", [USER_AGENT, "Authorization: Bearer " + token["access_token"], "Client-Id:" + client_id, "Content-Type: application/json"], HTTPClient.METHOD_POST, JSON.stringify(data))
+	request.request("https://api.twitch.tv/helix/eventsub/subscriptions", [USER_AGENT, "Authorization: Bearer " + token["access_token"], "Client-Id:" + client_id, "Content-Type: application/json"], HTTPClient.METHOD_GET)
 	var reply : Array = await(request.request_completed)
 	request.queue_free()
-	var response : Dictionary = JSON.parse_string(reply[3].get_string_from_utf8())
-	if (response.has("error")):
-		print("Subscription failed for event '%s'. Error %s (%s): %s" % [event_name, response["status"], response["error"], response["message"]])
+	var response_code := int(reply[1])
+	var raw_body := reply[3].get_string_from_utf8()
+	if response_code < 200 or response_code >= 300:
+		print("Failed to fetch Helix subscriptions (HTTP %d): %s" % [response_code, raw_body])
 		return
-	print("Now listening to '%s' events." % event_name)
+	var parsed = JSON.parse_string(raw_body)
+	var response : Dictionary = parsed if typeof(parsed) == TYPE_DICTIONARY else {}
+	var existing := {}
+	if response.has("data"):
+		for item in response["data"]:
+			# Build a simple key of type+version+condition JSON to match our bookkeeping
+			var cond_key := JSON.stringify(item.get("condition", {}))
+			existing[item["type"] + "|" + item.get("version", "") + "|" + cond_key] = true
+	# Register any local subscription not present in Helix
+	for sub in eventsub_subscriptions:
+		var key := sub["type"] + "|" + sub.get("version", "") + "|" + sub.get("condition_key", "")
+		if not existing.has(key):
+			print("[EVENTSUB] Local subscription missing on Helix, registering: %s" % sub["type"])
+			await(_register_eventsub_subscription(sub["type"], int(sub["version"]), sub["condition"]))
+	# Persist in case the sync caused any state changes (defensive)
+	_save_eventsub_subscriptions()
+	return
+
+func _save_eventsub_subscriptions() -> void:
+	if not DirAccess.dir_exists_absolute("user://gift"):
+		DirAccess.make_dir_recursive_absolute("user://gift")
+	var filename := "user://gift/eventsub_subscriptions.json"
+	var file := FileAccess.open(filename, FileAccess.WRITE)
+	if file == null:
+		print("[EVENTSUB] Failed to open subscription save file: %s" % filename)
+		return
+	file.store_string(JSON.stringify(eventsub_subscriptions))
+	file.close()
+
+func _load_eventsub_subscriptions() -> void:
+	var filename := "user://gift/eventsub_subscriptions.json"
+	if not FileAccess.file_exists(filename):
+		return
+	var text := FileAccess.get_file_as_string(filename)
+	var parsed = JSON.parse_string(text)
+	if typeof(parsed) == TYPE_ARRAY:
+		eventsub_subscriptions = parsed.duplicate(true)
+		print("[EVENTSUB] Loaded %d persisted subscriptions." % eventsub_subscriptions.size())
+	else:
+		print("[EVENTSUB] Could not parse persisted subscriptions file.")
 
 # Request capabilities from twitch.
 func request_caps(caps : String = "twitch.tv/commands twitch.tv/tags twitch.tv/membership") -> void:

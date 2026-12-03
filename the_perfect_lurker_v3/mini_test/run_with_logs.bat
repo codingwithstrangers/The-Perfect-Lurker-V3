@@ -67,6 +67,8 @@ if not exist "%EXE_PATH%" (
 for %%A in ("%EXE_PATH%") do (
     set "EXE_BASENAME=%%~nA"
 )
+for /f %%i in ('powershell -NoProfile -Command "$n=[System.IO.Path]::GetFileNameWithoutExtension(''%EXE_PATH%''); if($n -match 'track(?<n>\d+)'){ $matches['n'] } else { '' }"') do set "TRACK_NUM=%%i"
+if not defined TRACK_NUM set "TRACK_NUM=0"
 set "LOG_FILE=%LOG_DIR%\exe_runtime_!EXE_BASENAME!_%STAMP%.log"
 
 rem Validate matching .pck sidecar if it exists; allow EXE-only builds.
@@ -88,10 +90,18 @@ if exist "!EXPECTED_PCK!" (
 )
 
 echo Running: %EXE_PATH%
+if !TRACK_NUM! GTR 0 (
+    echo Track index from EXE selection: !TRACK_NUM!
+)
+
 echo Logging to: %LOG_FILE%
 echo ----------------------------------------
 
-powershell -NoProfile -ExecutionPolicy Bypass -Command "& '%EXE_PATH%' 2>&1 | ForEach-Object { '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '] ' + $_ } | Tee-Object -FilePath '%LOG_FILE%'"
+if !TRACK_NUM! GTR 0 (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "& '%EXE_PATH%' --track=!TRACK_NUM! 2>&1 | ForEach-Object { '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '] ' + $_ } | Tee-Object -FilePath '%LOG_FILE%'"
+) else (
+    powershell -NoProfile -ExecutionPolicy Bypass -Command "& '%EXE_PATH%' 2>&1 | ForEach-Object { '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '] ' + $_ } | Tee-Object -FilePath '%LOG_FILE%'"
+)
 set "EXIT_CODE=%ERRORLEVEL%"
 
 echo ----------------------------------------

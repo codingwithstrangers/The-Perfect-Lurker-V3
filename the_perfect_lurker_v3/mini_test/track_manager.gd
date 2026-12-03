@@ -28,8 +28,49 @@ func _ready() -> void:
 	#event_stream.leave_the_pit.connect(self.send_to_track)
 	
 	_populate_tracks()
+	_apply_cli_track_selection()
 	set_process_input(true)
 	# The old fallback track selection UI is disabled because the newer UI now handles track choice.
+
+func _apply_cli_track_selection() -> void:
+	var args = OS.get_cmdline_args()
+	for i in range(args.size()):
+		var arg = args[i]
+		if arg.begins_with("--track="):
+			var parsed_index = int(arg.split("=", true, 1)[1].strip_edges())
+			if parsed_index >= 0 and parsed_index < tracks.size():
+				_initialize_track(tracks[parsed_index])
+				print("[TrackManager] Initialized track from batch selection: ", tracks[parsed_index].name)
+			return
+		if arg == "--track" and i + 1 < args.size():
+			var parsed_index = int(args[i + 1].strip_edges())
+			if parsed_index >= 0 and parsed_index < tracks.size():
+				_initialize_track(tracks[parsed_index])
+				print("[TrackManager] Initialized track from batch selection: ", tracks[parsed_index].name)
+			return
+
+	var exe_track_index = _infer_track_from_executable_name()
+	if exe_track_index >= 0:
+		_initialize_track(tracks[exe_track_index])
+		print("[TrackManager] Initialized track from executable name: ", tracks[exe_track_index].name)
+		return
+
+	print("[TrackManager] No CLI track override supplied; waiting for explicit user selection.")
+
+func _infer_track_from_executable_name() -> int:
+	var exe_path = OS.get_executable_path()
+	var exe_name = exe_path.get_file().to_lower()
+	var match = RegEx.create_from_string("track(\\d+)")
+	var result = match.search(exe_name)
+	if result == null:
+		return -1
+	var track_number = int(result.get_string(1))
+	if track_number <= 0:
+		return -1
+	var index = track_number - 1
+	if index >= 0 and index < tracks.size():
+		return index
+	return -1
 
 func _populate_tracks() -> void:
 	if tracks.is_empty():

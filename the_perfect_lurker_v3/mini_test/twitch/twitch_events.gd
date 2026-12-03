@@ -164,6 +164,9 @@ func _connect_and_subscribe() -> void:
 	periodic_retry = false
 	current_reconnect_delay = RECONNECT_DELAY_SEC
 	_update_status_label("Connected")
+	# Restore session state saved during token-invalid or prior crash
+	if lurker_gang != null:
+		lurker_gang._load_session_state()
 	if login_channel != "":
 		_emit_connection_confirmation()
 
@@ -371,6 +374,9 @@ func _on_events_unavailable() -> void:
 func _on_user_token_invalid() -> void:
 	# Token loop can raise this after repeated refresh failures.
 	_update_status_label("Token Invalid")
+	# Persist minimal session state before forcing interactive re-auth so we can resume afterward.
+	if lurker_gang != null:
+		lurker_gang.save_session_state()
 	_schedule_reconnect("Token invalid")
 
 func _on_chat_sync_timer_timeout() -> void:

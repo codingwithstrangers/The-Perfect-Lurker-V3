@@ -183,7 +183,6 @@ shape = SubResource("CircleShape2D_0odxb")
 metadata/_edit_lock_ = true
 
 [node name="track3" type="Node2D" parent="."]
-visible = false
 
 [node name="MinimapBase" type="Sprite2D" parent="track3"]
 position = Vector2(558.34, 429)
@@ -289,6 +288,7 @@ shape = SubResource("CircleShape2D_0odxb")
 metadata/_edit_lock_ = true
 
 [node name="track5" type="Node2D" parent="."]
+visible = false
 position = Vector2(0.0351257, 0.416756)
 
 [node name="Starroad" type="Sprite2D" parent="track5"]
